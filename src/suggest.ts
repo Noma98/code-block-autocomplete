@@ -6,6 +6,15 @@ export interface Item {
 	cursor: number; // 삽입한 문자열 안에서 커서가 갈 위치
 }
 
+export interface Options {
+	minChars: number;
+	disabled: string[];
+	customWords: Record<string, string>;
+	suggestInComments: boolean;
+}
+
+export const DEFAULT_OPTIONS: Options = { minChars: 2, disabled: [], customWords: {}, suggestInComments: false };
+
 export interface Match {
 	from: number; // 현재 줄에서 바꿀 시작 위치
 	items: Item[];
@@ -88,24 +97,201 @@ const JS_LANGS = new Set(['js', 'jsx', 'ts', 'tsx']);
 
 const TAG_LANGS = new Set(['html', 'jsx', 'tsx']);
 
-/** cursorLine이 코드블록 안이면 언어를, 아니면 null을 돌려준다 */
-export function findLanguage(getLine: (n: number) => string, cursorLine: number): string | null {
-	let fence: string | null = null;
-	let lang = '';
-	for (let i = 0; i < cursorLine; i++) {
-		const m = getLine(i).match(/^\s*(`{3,}|~{3,})\s*(.*)$/);
+export const LANGUAGES = ['js', 'jsx', 'ts', 'tsx', 'html', 'css', 'scss', 'python', 'bash', 'sql', 'java', 'kotlin', 'c'];
+
+const TYPES = words(
+	'string number boolean unknown any void never null undefined object symbol bigint Record Array Promise Partial Required Readonly Pick Omit Map Set Date'
+);
+// 값 자리에서는 쓸 수 없는 타입 이름 (TS 예약어 목록에도 들어 있다)
+const TYPE_ONLY = new Set(words('string number boolean any never unknown void'));
+const PSEUDO_CLASSES = words(
+	'hover focus focus-visible focus-within active visited disabled enabled checked first-child last-child first-of-type last-of-type nth-child() not() has() is() root empty'
+);
+const PSEUDO_ELEMENTS = words('before after placeholder selection marker first-line first-letter');
+
+export interface Block {
+	lang: string;
+	/** 블록 안에서 커서 줄보다 앞에 있는 줄들 (인용 기호 제거) */
+	lines: string[];
+	/** 커서 줄에서 콜아웃/인용 기호가 차지하는 글자 수 */
+	offset: number;
+}
+
+/** 앞의 > 기호를 max개까지 떼어낸다 */
+function unquote(line: string, max = Infinity) {
+	let depth = 0;
+	let text = line;
+	while (depth < max) {
+		const m = text.match(/^ {0,3}> ?/);
+		if (!m) break;
+		text = text.slice(m[0].length);
+		depth++;
+	}
+	return { depth, text };
+}
+
+/** cursorLine이 코드블록 안이면 블록 정보를, 아니면 null을 돌려준다 */
+export function findBlock(getLine: (n: number) => string, cursorLine: number): Block | null {
+	let fence: { mark: string; depth: number; lang: string } | null = null;
+	let lines: string[] = [];
+	for (let i = 0; i <= cursorLine; i++) {
+		const raw = getLine(i);
+		// 인용/콜아웃을 벗어나면 그 안의 블록도 끝난다
+		if (fence && unquote(raw, fence.depth).depth < fence.depth) fence = null;
+
+		if (i === cursorLine) {
+			if (!fence) return null;
+			const { text } = unquote(raw, fence.depth);
+			return { lang: fence.lang, lines, offset: raw.length - text.length };
+		}
+
+		const { depth, text } = unquote(raw, fence ? fence.depth : Infinity);
+		const m = text.match(/^\s*(`{3,}|~{3,})\s*(.*)$/);
 		const mark = m?.[1];
-		if (!mark) continue;
-		const info = (m[2] ?? '').trim();
-		if (fence === null) {
-			fence = mark;
-			lang = (info.split(/\s+/)[0] ?? '').toLowerCase();
-		} else if (mark.startsWith(fence) && info === '') {
+		const info = (m?.[2] ?? '').trim();
+		if (!fence) {
+			if (mark) {
+				const name = (info.split(/\s+/)[0] ?? '').toLowerCase();
+				fence = { mark, depth, lang: ALIASES[name] ?? name };
+				lines = [];
+			}
+		} else if (mark && mark.startsWith(fence.mark) && info === '') {
 			fence = null;
+		} else {
+			lines.push(text);
 		}
 	}
-	// 지금 줄이 닫는 ``` 인 경우 등은 단어 패턴에 걸리지 않는다
-	return fence === null ? null : (ALIASES[lang] ?? lang);
+	return null;
+}
+
+const C_STYLE = ['js', 'jsx', 'ts', 'tsx', 'java', 'kotlin', 'c', 'scss'];
+
+/** 커서가 주석 안인지 확인하고, 주석과 문자열 내용을 지운 코드를 만든다 */
+export function scan(lang: string, code: string): { inComment: boolean; clean: string } {
+	const line = C_STYLE.includes(lang) ? '//' : lang === 'python' || lang === 'bash' ? '#' : lang === 'sql' ? '--' : '';
+	const block: [string, string] | null =
+		lang === 'html' ? ['<!--', '-->'] : C_STYLE.includes(lang) || lang === 'css' || lang === 'sql' ? ['/*', '*/'] : null;
+
+	let clean = '';
+	let end = ''; // 열려 있는 주석이나 문자열을 닫는 표시
+	let comment = false;
+	for (let i = 0; i < code.length; i++) {
+		const ch = code.charAt(i);
+		if (end) {
+			if (!comment && ch === '\\') {
+				i++;
+			} else if (code.startsWith(end, i)) {
+				i += end.length - 1;
+				if (!comment) clean += end;
+				end = '';
+				comment = false;
+			} else if (ch === '\n') {
+				clean += ch;
+				// 따옴표 하나짜리 문자열은 줄이 끝나면 닫힌 것으로 본다
+				if (end === '"' || end === "'") end = '';
+			}
+		} else if (block && code.startsWith(block[0], i)) {
+			end = block[1];
+			comment = true;
+			i += block[0].length - 1;
+		} else if (line && code.startsWith(line, i) && (lang !== 'bash' || i === 0 || /\s/.test(code.charAt(i - 1)))) {
+			end = '\n';
+			comment = true;
+		} else if (lang !== 'html' && (ch === '"' || ch === "'" || ch === '`')) {
+			end = ch;
+			clean += ch;
+		} else {
+			clean += ch;
+		}
+	}
+	return { inComment: comment, clean };
+}
+
+/** 아직 닫히지 않은 괄호 중 가장 안쪽 것 */
+function openBracket(code: string): { char: string; index: number } | null {
+	const stack: { char: string; index: number }[] = [];
+	for (let i = 0; i < code.length; i++) {
+		const char = code.charAt(i);
+		if ('([{'.includes(char)) stack.push({ char, index: i });
+		else if (')]}'.includes(char)) stack.pop();
+	}
+	return stack.pop() ?? null;
+}
+
+/** ')' 로 끝나는 코드가 함수 선언부인지 확인한다. 삼항 연산자의 f() : 는 아니다 */
+function isSignature(code: string): boolean {
+	// 지금 닫는 ')'와 짝이 되는 '(' 를 찾는다
+	const open = openBracket(code);
+	if (open?.char !== '(') return false;
+	const before = code.slice(0, open.index);
+	return /(?:\bfunction\b\s*\*?\s*[\w$]*|=|[(,]|(?:^|[{};\n])\s*(?:(?:public|private|protected|static|async)\s+)*(?!(?:if|while|for|switch)\b)[\w$]+\??)\s*(?:async\s*)?(?:<[^()]*>)?\s*$/.test(
+		before
+	);
+}
+
+/** ':' 뒤가 타입 자리인지 판단한다. 객체, case, 삼항 연산자는 제외 */
+function isTypePosition(code: string): boolean {
+	// ': string | nu' 처럼 앞에 이어진 유니온 타입은 걷어낸다
+	const head = code.replace(/[A-Za-z]\w*$/, '').replace(/(?:[\w.<>[\]]+\s*\|\s*)+$/, '');
+	if (!/:\s*$/.test(head)) return false;
+	if (/\b(?:const|let|var)\s+[\w$]+\s*:\s*$/.test(head)) return true;
+	if (/\b(?:const|let|var)\s+(?:\{[^{}=]*\}|\[[^\]=]*\])\s*:\s*$/.test(head)) return true;
+	const returns = head.match(/\)\s*:\s*$/);
+	if (returns) return isSignature(head.slice(0, returns.index));
+
+	const open = openBracket(head);
+	if (!open) return false;
+	if (open.char === '(') {
+		return /[(,]\s*(?:(?:\.\.\.)?[\w$]+\??|\{[^(){}]*\}|\[[^\]]*\])\s*:\s*$/.test(head);
+	}
+	if (open.char === '[') {
+		const owner = head.slice(0, open.index);
+		return /:\s*$/.test(owner) && isTypePosition(owner);
+	}
+	if (open.char === '{') {
+		const owner = head.slice(0, open.index);
+		// const a: { , as { , useState<{ 처럼 타입 자리에 바로 쓴 객체 타입
+		const inline = /(?:<|\bas|(?<!\|)\||(?<!&)&)\s*$/.test(owner) || (/:\s*$/.test(owner) && isTypePosition(owner));
+		return (
+			(inline || /(?:\binterface\s[^{};=]*|\bclass\s[^{};=]*|\btype\s+\w+[^{};=]*=\s*)$/.test(owner)) &&
+			/(?:^|[{;,\n])\s*(?:(?:public|private|protected|readonly|static)\s+)*[\w$]+[?!]?\s*:\s*$/.test(head)
+		);
+	}
+	return false;
+}
+
+const plain = (k: string): Item => ({ label: k, insert: k, cursor: k.length });
+
+function pseudoMatch(before: string, code: string): Match | null {
+	const m = before.match(/(::?)([a-z-]*)$/);
+	if (!m) return null;
+	const colons = m[1] ?? '';
+	const typed = m[2] ?? '';
+
+	const head = code.slice(0, code.length - typed.length - colons.length);
+	const segment = head.split(/[{};]/).pop() ?? '';
+	// @media (max-width: 처럼 괄호 안이면 제외
+	if (segment.split('(').length > segment.split(')').length) return null;
+	const selector = segment.trim();
+	const last = selector.split(/[\s,>+~]+/).pop() ?? '';
+	const topLevel = openBracket(head)?.char !== '{';
+	const isSelector =
+		selector === '' ||
+		(topLevel && !/^[$@]/.test(selector)) ||
+		/[.#&[\]*)]/.test(last) ||
+		TAGS.includes(last.replace(/:.*$/, ''));
+	if (!isSelector) return null;
+
+	const fn = (name: string, prefix: string, label: string): Item => {
+		const insert = prefix + name;
+		return { label: label + name, insert, cursor: name.endsWith('()') ? insert.length - 1 : insert.length };
+	};
+	const items = [
+		...(colons === ':' ? PSEUDO_CLASSES.filter((k) => k.startsWith(typed)).map((k) => fn(k, '', ':')) : []),
+		// ':' 하나만 친 상태에서 가상 요소를 고르면 ':'를 하나 더 넣는다
+		...PSEUDO_ELEMENTS.filter((k) => k.startsWith(typed)).map((k) => fn(k, colons === ':' ? ':' : '', '::')),
+	].filter((item) => item.insert !== typed);
+	return items.length ? { from: before.length - typed.length, items } : null;
 }
 
 function tagItem(name: string, after: string, jsx: boolean): Item {
@@ -121,7 +307,37 @@ function tagItem(name: string, after: string, jsx: boolean): Item {
 	return { label, insert: `${name}></${name}>`, cursor: name.length + 1 };
 }
 
-export function getMatch(lang: string, before: string, after: string): Match | null {
+export function getMatch(
+	lang: string,
+	before: string,
+	after: string,
+	options: Options = DEFAULT_OPTIONS,
+	previous: string[] = []
+): Match | null {
+	if (options.disabled.includes(lang)) return null;
+	const { inComment, clean } = scan(lang, [...previous, before].join('\n'));
+	if (inComment && !options.suggestInComments) return null;
+
+	if (lang === 'html') {
+		const doctype = before.match(/<!([A-Za-z]*)$/);
+		if (doctype && 'doctype'.startsWith((doctype[1] ?? '').toLowerCase())) {
+			const insert = '<!DOCTYPE html>';
+			const items = [{ label: insert, insert, cursor: insert.length }];
+			return { from: before.length - doctype[0].length, items: after.startsWith('>') ? [] : items };
+		}
+	}
+	if (!inComment && (lang === 'css' || lang === 'scss')) {
+		const pseudo = pseudoMatch(before, clean);
+		if (pseudo) return pseudo;
+	}
+	if (!inComment && (lang === 'ts' || lang === 'tsx')) {
+		const typed = before.match(/[A-Za-z]\w*$/)?.[0];
+		if (typed && isTypePosition(clean)) {
+			const items = TYPES.filter((k) => k.startsWith(typed) && k !== typed).map(plain);
+			return items.length ? { from: before.length - typed.length, items } : null;
+		}
+	}
+
 	if (TAG_LANGS.has(lang)) {
 		const tag = before.match(/<([A-Za-z][A-Za-z0-9]*)$/);
 		if (tag) {
@@ -149,8 +365,9 @@ export function getMatch(lang: string, before: string, after: string): Match | n
 		}
 	}
 
-	const list = KEYWORDS[lang];
-	if (!list) return null;
+	const custom = words(options.customWords[lang] ?? '').filter(Boolean);
+	const list = [...new Set([...(KEYWORDS[lang] ?? []), ...custom.flatMap((w) => w.split(/[\s,]+/)).filter(Boolean)])];
+	if (!list.length) return null;
 	const isStyle = lang === 'css' || lang === 'scss';
 	const pattern = isStyle
 		? /@?[A-Za-z][A-Za-z-]*$|@$/
@@ -158,18 +375,35 @@ export function getMatch(lang: string, before: string, after: string): Match | n
 			? /#?[A-Za-z_]\w*$/
 			: /[A-Za-z_$][\w$]*$/;
 	const word = before.match(pattern)?.[0];
-	if (!word || word.length < 2) return null;
+	if (!word || word.length < options.minChars) return null;
 	// obj.con 같은 속성 접근에는 띄우지 않는다
 	if (!isStyle && before.charAt(before.length - word.length - 1) === '.') return null;
 
 	// SQL은 대소문자 구분 없이 찾고, 전부 소문자로 쳤으면 소문자로 넣는다
 	const sql = lang === 'sql';
 	const lower = sql && word === word.toLowerCase();
+	// 여기까지 왔는데 ':' 뒤라면 타입 자리가 아니다 (case, 객체, 삼항 연산자)
+	const valueAfterColon = (lang === 'ts' || lang === 'tsx') && /:\s*[A-Za-z_$][\w$]*$/.test(clean);
 	const items = list
+		.filter((k) => !(valueAfterColon && TYPE_ONLY.has(k)))
 		.map((k) => (lower ? k.toLowerCase() : k))
 		.filter((k) =>
 			sql ? k.toUpperCase().startsWith(word.toUpperCase()) && k.toUpperCase() !== word.toUpperCase() : k.startsWith(word) && k !== word
 		)
 		.map((k) => ({ label: k, insert: k, cursor: k.length }));
 	return items.length ? { from: before.length - word.length, items } : null;
+}
+
+/** 문서와 커서 위치를 받아 추천을 돌려준다. from은 실제 줄의 위치 */
+export function complete(
+	getLine: (n: number) => string,
+	line: number,
+	ch: number,
+	options: Options = DEFAULT_OPTIONS
+): Match | null {
+	const block = findBlock(getLine, line);
+	if (!block || ch < block.offset) return null;
+	const text = getLine(line);
+	const match = getMatch(block.lang, text.slice(block.offset, ch), text.slice(ch), options, block.lines);
+	return match && match.items.length ? { from: match.from + block.offset, items: match.items } : null;
 }

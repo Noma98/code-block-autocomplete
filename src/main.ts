@@ -5,40 +5,53 @@ import {
 	EditorSuggest,
 	EditorSuggestContext,
 	EditorSuggestTriggerInfo,
+	KeymapEventHandler,
 	Plugin,
 } from 'obsidian';
-import { findLanguage, getMatch, Item } from './suggest';
+import { DEFAULT_SETTINGS, Settings, SettingsTab } from './settings';
+import { complete, Item } from './suggest';
 
-// 문서화되지 않은 내부 API: 현재 선택된 항목을 확정한다
+// 문서화되지 않은 내부 API
 interface SuggestInternals {
 	suggestions?: { useSelectedItem(evt: KeyboardEvent): boolean };
+}
+interface ScopeInternals {
+	keys?: (KeymapEventHandler & { key: string | null; modifiers: string | null })[];
 }
 
 class CodeSuggest extends EditorSuggest<Item> {
 	private items: Item[] = [];
 
-	constructor(app: App) {
+	constructor(app: App, private getSettings: () => Settings) {
 		super(app);
-		this.scope.register([], 'Tab', (evt) => {
+
+		// 기본 Enter 동작을 제거해야 설정에 따라 줄바꿈을 허용할 수 있다
+		const keys = (this.scope as unknown as ScopeInternals).keys ?? [];
+		for (const handler of [...keys]) {
+			if (handler.key === 'Enter' && !handler.modifiers) this.scope.unregister(handler);
+		}
+
+		const accept = (evt: KeyboardEvent) => {
 			(this as unknown as SuggestInternals).suggestions?.useSelectedItem(evt);
 			return false;
+		};
+		this.scope.register([], 'Tab', accept);
+		this.scope.register([], 'Enter', (evt) => {
+			if (this.getSettings().acceptWithEnter) return accept(evt);
+			this.close();
+			return undefined; // 에디터가 줄바꿈을 처리한다
 		});
 	}
 
 	onTrigger(cursor: EditorPosition, editor: Editor): EditorSuggestTriggerInfo | null {
-		const lang = findLanguage((n) => editor.getLine(n), cursor.line);
-		if (lang === null) return null;
-
-		const line = editor.getLine(cursor.line);
-		const before = line.slice(0, cursor.ch);
-		const match = getMatch(lang, before, line.slice(cursor.ch));
+		const match = complete((n) => editor.getLine(n), cursor.line, cursor.ch, this.getSettings());
 		if (!match) return null;
 
 		this.items = match.items;
 		return {
 			start: { line: cursor.line, ch: match.from },
 			end: cursor,
-			query: before.slice(match.from),
+			query: editor.getLine(cursor.line).slice(match.from, cursor.ch),
 		};
 	}
 
@@ -59,8 +72,22 @@ class CodeSuggest extends EditorSuggest<Item> {
 	}
 }
 
-export default class CodeFenceAutocompletePlugin extends Plugin {
-	onload(): void {
-		this.registerEditorSuggest(new CodeSuggest(this.app));
+export default class CodeBlockAutocompletePlugin extends Plugin {
+	settings: Settings = DEFAULT_SETTINGS;
+
+	async onload(): Promise<void> {
+		const saved = (await this.loadData()) as Partial<Settings> | null;
+		this.settings = {
+			...DEFAULT_SETTINGS,
+			...saved,
+			disabled: [...(saved?.disabled ?? [])],
+			customWords: { ...saved?.customWords },
+		};
+		this.addSettingTab(new SettingsTab(this.app, this));
+		this.registerEditorSuggest(new CodeSuggest(this.app, () => this.settings));
+	}
+
+	async saveSettings(): Promise<void> {
+		await this.saveData(this.settings);
 	}
 }
