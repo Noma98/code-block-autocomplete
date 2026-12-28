@@ -1,0 +1,42 @@
+name: Bug report
+description: Something does not work as expected
+title: "[Bug] "
+labels: [bug]
+body:
+  - type: textarea
+    id: code
+    attributes:
+      label: Code block
+      description: Paste the whole code block, including the language name. Mark the cursor position with |
+      placeholder: |
+        ```ts
+        const name: st|
+        ```
+      render: markdown
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What did you expect, and what happened?
+    validations:
+      required: true
+  - type: input
+    id: plugin-version
+    attributes:
+      label: Plugin version
+      placeholder: 1.1.0
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Obsidian version and operating system
+      placeholder: Obsidian version, macOS / Windows / Linux / iOS / Android
+    validations:
+      required: true
+  - type: textarea
+    id: extra
+    attributes:
+      label: Screenshots or other details
+      description: Include your plugin settings if you changed them.
