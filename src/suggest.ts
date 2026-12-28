@@ -146,7 +146,9 @@ export function findBlock(getLine: (n: number) => string, cursorLine: number): B
 		}
 
 		const { depth, text } = unquote(raw, fence ? fence.depth : Infinity);
-		const m = text.match(/^\s*(`{3,}|~{3,})\s*(.*)$/);
+		// '- ```js' 처럼 리스트 기호 뒤에서 여는 블록 (닫는 줄에는 기호가 없다)
+		const source: string = fence ? text : text.replace(/^\s*(?:(?:[-*+]|\d+[.)])\s+(?:\[.\]\s+)?)+/, '');
+		const m: RegExpMatchArray | null = source.match(/^\s*(`{3,}|~{3,})\s*(.*)$/);
 		const mark = m?.[1];
 		const info = (m?.[2] ?? '').trim();
 		if (!fence) {
