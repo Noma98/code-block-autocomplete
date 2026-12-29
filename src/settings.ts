@@ -82,6 +82,18 @@ export class SettingsTab extends PluginSettingTab {
 					);
 				},
 			},
+			{
+				name: 'Suggest inside strings',
+				desc: 'When on, suggestions also appear while you write text in quotes.',
+				render: (setting) => {
+					setting.addToggle((toggle) =>
+						toggle.setValue(settings.suggestInStrings).onChange(async (value) => {
+							settings.suggestInStrings = value;
+							await this.plugin.saveSettings();
+						})
+					);
+				},
+			},
 		];
 	}
 

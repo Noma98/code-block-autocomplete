@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import { build } from 'esbuild';
 
 const out = await build({ entryPoints: ['src/suggest.ts'], bundle: true, format: 'esm', write: false });
-const { complete, DEFAULT_OPTIONS } = await import('data:text/javascript,' + encodeURIComponent(out.outputFiles[0].text));
+const { complete, DEFAULT_OPTIONS, KEYWORDS, MEMBERS } = await import('data:text/javascript,' + encodeURIComponent(out.outputFiles[0].text));
 
 /** '|'를 커서로 보고 추천 결과를 구한다 */
 function run(fence, code, options = {}) {
@@ -131,4 +131,125 @@ test('suggestions in comments can be turned on', () => {
 	has('print', 'python', '# pri|', on);
 	none('js', '// con|');
 	assert.ok(!labels('ts', 'const a: // s|', on).includes('string'));
+});
+
+test('every keyword and member can be completed', () => {
+	for (const [lang, list] of Object.entries(KEYWORDS)) {
+		const seen = new Set(list);
+		for (const word of seen) {
+			const typed = word.replace(/\(\)$/, '').slice(0, -1);
+			// 두 글자 이하이거나, 앞부분이 그 자체로 완성된 단어인 경우는 제외
+			if (typed.length < 2 || (['bash', 'sql'].includes(lang) && seen.has(typed))) continue;
+			has(word, lang, typed + '|');
+		}
+	}
+	for (const [lang, objects] of Object.entries(MEMBERS))
+		for (const [object, names] of Object.entries(objects))
+			assert.deepEqual(labels(lang, object + '.|'), names.split(' '), `${lang} ${object}`);
+});
+
+test('member lists have no duplicates', () => {
+	for (const objects of Object.values(MEMBERS))
+		for (const [object, names] of Object.entries(objects))
+			assert.equal(new Set(names.split(' ')).size, names.split(' ').length, object);
+});
+
+test('members of nested and language specific objects', () => {
+	has('addEventListener', 'js', 'window.add|');
+	has('getItem', 'ts', 'window.localStorage.g|');
+	has('writeText', 'js', 'navigator.clipboard.|');
+	has('println', 'java', 'System.out.pr|');
+	has('out', 'java', 'System.|');
+	has('join', 'python', 'os.path.|');
+	has('loads', 'py', 'data = json.lo|');
+	has('useState', 'tsx', 'React.useS|');
+	none('js', 'React.useS|');
+	none('js', 'os.path.|');
+	none('java', 'console.|');
+	none('python', 'self.os.|');
+	none('java', 'java.util.Map.|');
+	none('js', 'get().window.|');
+	none('js', 'window.foo.|');
+	none('js', 'constructor.|');
+});
+
+test('spread is not a property access', () => {
+	has('values', 'js', 'Math.max(...Object.va|');
+	has('document', 'js', '[...docu|');
+	none('js', 'a.docu|');
+});
+
+test('a finished word is not replaced', () => {
+	for (const code of ['fi|', 'do|', 'then|']) none('bash', code);
+	for (const code of ['a TEXT NOT NULL|', 'a DATE|', 'a date|', 'a JSON|']) none('sql', code);
+	has('NULLIF', 'sql', 'NULLI|');
+	none('js', 'location.host|');
+	none('python', 'json.load|');
+	has('document', 'js', 'do|');
+	has('border-radius', 'css', 'border|');
+});
+
+test('css values and functions', () => {
+	assert.equal(first('css', '.a {\n  cursor: po|').label, 'pointer');
+	assert.equal(first('css', '.a {\n  po|').label, 'position');
+	has('opacity', 'css', '.a { transition: op|');
+	assert.deepEqual(first('css', '.a { width: cal|'), { label: 'calc()', insert: 'calc()', cursor: 5 });
+	assert.deepEqual(first('css', '.a { width: cal|(1px)'), { label: 'calc()', insert: 'calc', cursor: 4 });
+	for (const code of ['color: #ab|', '.con|', '--bor|', 'var(--col|', '$col|', '#con|']) none('scss', code);
+	has('btn-large', 'css', '.bt|', { customWords: { css: 'btn-large' } });
+});
+
+test('names, options and paths are not keywords', () => {
+	for (const code of ['ls --he|', 'find . -ex|', '/usr/so|', './ma|']) none('bash', code);
+	none('c', 'node->re|');
+	none('c', '#include <std|');
+	has('return', 'c', 'a - b; re|');
+});
+
+test('new tags', () => {
+	assert.equal(first('html', '<sour|').insert, 'source>');
+	assert.equal(first('jsx', '<sour|').insert, 'source />');
+	assert.equal(first('html', '<figc|').insert, 'figcaption></figcaption>');
+	assert.equal(first('html', '<d|').label, '<div>');
+	assert.equal(first('tsx', '<Susp|').insert, 'Suspense></Suspense>');
+	none('tsx', '<Butt|');
+	none('html', '<Susp|');
+});
+
+test('typescript utility and react types', () => {
+	has('ReturnType', 'ts', 'type A = Ret|');
+	has('HTMLInputElement', 'ts', 'el as HTML|');
+	has('ReactNode', 'tsx', 'interface P {\n  children: Rea|');
+	none('ts', 'interface P {\n  children: ReactN|');
+	assert.ok(!labels('ts', 'const o = { a: Par|').includes('Partial'));
+});
+
+test('no suggestions in strings', () => {
+	const cases = [
+		['js', "const a = 'con|"], ['js', "const a = 'con|'"], ['js', 'const a = "docu|"'], ['js', 'a(`con|`)'],
+		['js', '`line\n con|'], ['js', '`${a} con|'], ['js', "'window.add|"], ['ts', "const a = 'con|"],
+		['jsx', '<p className="fle|">'], ['css', 'content: "col|'], ['python', "a = 'pri|"], ['python', 'f"pri|'],
+		['python', '\"\"\"\nit\'s\npri|'], ['python', "'''\npri|"], ['python', 'f"{{pri|'], ['bash', 'echo "ec|'],
+		['bash', "awk 'pri|"], ['sql', "WHERE a = 'sel|"], ['java', 'String s = "ret|'], ['java', 'var s = \"\"\"\n  ret|'],
+		['kotlin', 'val s = "ret|'], ['c', 'printf("ret|'],
+	];
+	for (const [fence, code] of cases) {
+		none(fence, code);
+	}
+	has('const', 'js', "'con|", { suggestInStrings: true });
+	has('print', 'python', '\"\"\"\npri|', { suggestInStrings: true });
+	none('js', "// 'con|", { suggestInStrings: true });
+});
+
+test('code around and inside strings still gets suggestions', () => {
+	for (const [want, fence, code] of [
+		['const', 'js', "a('x'); con|"], ['const', 'js', "'it\\'s'; con|"], ['const', 'js', "'open\ncon|"],
+		['document', 'js', '`a ${docu|'], ['document', 'js', '`a ${docu|}`'], ['floor', 'js', '`${{ a: 1 }.a + Math.fl|'],
+		['document', 'js', '`${a ? `${docu|'], ['const', 'js', '`${{ a: `x` }}`; con|'], ['const', 'js', '`a\nb`; con|'],
+		['document', 'js', "s.replace(/'/g, docu|"], ['document', 'js', 's.split(/["/]/, docu|'], ['document', 'js', "a / b; 'c'; docu|"],
+		['<button>', 'jsx', "<p>Don't <butt|"], ['print', 'python', 'f"{pri|'], ['print', 'python', '\"\"\"doc\"\"\"\npri|'],
+		['print', 'python', "a = ''\npri|"], ['len', 'python', "f'{a}' + str(le|"], ['curl', 'bash', 'a="$(cur|'],
+		['curl', 'bash', '`cur|'], ['echo', 'bash', "echo 'a\\'; ec|"], ['return', 'kotlin', '"${retu|'],
+		['return', 'java', "char c = '\"'; retu|"], ['select', 'sql', "'it''s'; sel|"], ['<div>', 'html', "it's <di|"],
+	]) has(want, fence, code);
 });
